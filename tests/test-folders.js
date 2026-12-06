@@ -21,6 +21,8 @@ telegramService.createPrivateChannel = async (name) => {
   return ch;
 };
 
+telegramService.updateChannelName = async () => true;
+
 telegramService.uploadFileToChannel = async (channelId, _hash, _filePath, fileName, _cb, folderPath = '') => {
   const id = nextMsg++;
   const arr = mockChannels.get(channelId) || [];
@@ -196,6 +198,28 @@ async function reqJson(port, method, reqPath, body, token) {
     assert.strictEqual(davDel.status, 204);
     const docsAfter = await reqJson(port, 'GET', `/api/bucket/display/${bucketId}?path=Docs/2026`, null, tok);
     assert.strictEqual(docsAfter.body.data.length, 0);
+
+    // 10. Windows Explorer flow: MKCOL /webdav/New Folder -> MOVE /webdav/New Folder -> /webdav/Projects
+    const mkNew = await reqRaw(port, 'MKCOL', '/webdav/New%20Folder', { Authorization: basic });
+    assert.strictEqual(mkNew.status, 201);
+    const mkDup = await reqRaw(port, 'MKCOL', '/webdav/New%20Folder', { Authorization: basic });
+    assert.strictEqual(mkDup.status, 405, 'Duplicate drive MKCOL must return 405');
+
+    const renameDrive = await reqRaw(port, 'MOVE', '/webdav/New%20Folder', {
+      Authorization: basic,
+      Destination: `http://127.0.0.1:${port}/webdav/Projects`,
+    });
+    assert.strictEqual(renameDrive.status, 201, 'Top-level WebDAV drive rename must succeed');
+
+    const propRoot = await reqRaw(port, 'PROPFIND', '/webdav/', { Authorization: basic, Depth: '1' });
+    assert.ok(propRoot.raw.includes('/webdav/Projects/'), 'Renamed drive must appear in WebDAV root');
+    assert.ok(!propRoot.raw.includes('/webdav/New%20Folder/'), 'Old drive name must not remain');
+
+    const renamePhotos = await reqRaw(port, 'MOVE', '/webdav/Photos', {
+      Authorization: basic,
+      Destination: `http://127.0.0.1:${port}/webdav/MyPhotos`,
+    });
+    assert.strictEqual(renamePhotos.status, 403, 'Protected Photos folder cannot be renamed');
 
     console.log('✓ All nested OneDrive-style folder, move, delete & WebDAV tests passed!');
   } finally {

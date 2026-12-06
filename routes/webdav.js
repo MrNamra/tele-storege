@@ -649,6 +649,13 @@ router.all('*', async (req, res, next) => {
       return res.status(201).end();
     }
 
+    const existingDrive = db
+      .prepare('SELECT id FROM buckets WHERE user_id = ? AND LOWER(bucketName) = LOWER(?)')
+      .get(req.user.id, bucketName);
+    if (existingDrive) {
+      return res.status(405).send('Drive already exists');
+    }
+
     if (req.user.bucketAllowed < 1) {
       return res.status(507).send('Drive quota exceeded');
     }
@@ -701,7 +708,47 @@ router.all('*', async (req, res, next) => {
     }
 
     const dest = parseWebdavSegments(destPathname);
-    if (!dest.bucketName || src.bucketName !== dest.bucketName || !src.subPath || !dest.subPath) {
+    if (!dest.bucketName) {
+      return res.status(400).send('Invalid MOVE destination');
+    }
+
+    // Top-level Drive rename (e.g. Windows "New Folder" -> "Projects")
+    if (!src.subPath && !dest.subPath) {
+      const bucket = await resolveUserBucket(req.user, src.bucketName);
+      if (!bucket) return res.status(404).send('Drive not found');
+      if (bucket.kind === 'photos') {
+        return res.status(403).send('Photos folder cannot be renamed');
+      }
+
+      if (bucket.bucketName.toLowerCase() === dest.bucketName.toLowerCase()) {
+        // Case-only rename (or no-op)
+        db.prepare('UPDATE buckets SET bucketName = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+          .run(dest.bucketName, bucket.id);
+      } else {
+        const conflict = db
+          .prepare('SELECT id FROM buckets WHERE user_id = ? AND LOWER(bucketName) = LOWER(?) AND id != ?')
+          .get(req.user.id, dest.bucketName, bucket.id);
+        if (conflict) {
+          return res.status(412).send('A drive with that name already exists');
+        }
+
+        try {
+          if (bucket.channel_id && bucket.access_hash) {
+            await telegramService.updateChannelName(bucket.channel_id, bucket.access_hash, dest.bucketName);
+          }
+        } catch (err) {
+          console.warn('[WebDAV] Update channel title warning:', err.message);
+        }
+
+        db.prepare('UPDATE buckets SET bucketName = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+          .run(dest.bucketName, bucket.id);
+      }
+
+      res.set('Location', encodeWebdavHref(basePrefix, dest.bucketName, '', true));
+      return res.status(201).end();
+    }
+
+    if (src.bucketName.toLowerCase() !== dest.bucketName.toLowerCase() || !src.subPath || !dest.subPath) {
       return res.status(403).send('Cross-drive moves are not supported');
     }
 
