@@ -8,6 +8,7 @@ const { processNextJob } = require('../services/queueService');
 const { getAssembledDir, safeMkdirSync } = require('../utils/storagePaths');
 const { safeDecryptId, safeEncryptId } = require('../utils/crypto');
 const { canAccessBucket } = require('../middleware/AuthMiddleware');
+const { splitRelativeFilePath, ensureFolderHierarchy } = require('../utils/folderPaths');
 
 const uploadFile = async (req, res) => {
   if (req.setTimeout) req.setTimeout(30 * 60 * 1000);
@@ -38,29 +39,34 @@ const uploadFile = async (req, res) => {
       files.some((f) => (f.size || 0) > 25 * 1024 * 1024);
 
     const isExplicitSync = req.query.sync === '1' || req.query.sync === 'true';
+    const baseFolderPath = req.body.folder_path || req.body.folderPath || req.query.folder_path || '';
 
     const results = [];
 
     for (const file of files) {
+      const { fileName: cleanFileName, folderPath } = splitRelativeFilePath(file.originalname, baseFolderPath);
+      if (folderPath) ensureFolderHierarchy(bucket.id, folderPath);
+
       if (isAsync && !isExplicitSync) {
         // Enqueue large files to background upload queue so the HTTP connection never times out
         try {
           const uploadId = crypto.randomUUID();
-          const safeName = (file.originalname || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
+          const safeName = cleanFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
           const targetDir = getAssembledDir();
           safeMkdirSync(targetDir);
           const finalPath = path.join(targetDir, `${uploadId}_${safeName}`);
           fs.renameSync(file.path, finalPath);
 
           db.prepare(
-            `INSERT INTO upload_queues (upload_id, bucket_id, channel_id, file_path, file_name, file_size, status, progress, user_id, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-          ).run(uploadId, bucket.id, bucket.channel_id, finalPath, file.originalname, file.size || 0, userId);
+            `INSERT INTO upload_queues (upload_id, bucket_id, channel_id, file_path, file_name, file_size, status, progress, user_id, folder_path, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+          ).run(uploadId, bucket.id, bucket.channel_id, finalPath, cleanFileName, file.size || 0, userId, folderPath);
 
           processNextJob();
 
           results.push({
-            name: file.originalname,
+            name: cleanFileName,
+            folder_path: folderPath,
             uploaded: true,
             queued: true,
             upload_id: uploadId,
@@ -73,7 +79,7 @@ const uploadFile = async (req, res) => {
             try { fs.unlinkSync(file.path); } catch (_) {}
           }
           results.push({
-            name: file.originalname,
+            name: cleanFileName,
             uploaded: false,
             error: err.message,
           });
@@ -85,18 +91,21 @@ const uploadFile = async (req, res) => {
             bucket.channel_id,
             bucket.access_hash,
             file.path,
-            file.originalname
+            cleanFileName,
+            undefined,
+            folderPath
           );
 
           results.push({
-            name: file.originalname,
+            name: cleanFileName,
+            folder_path: folderPath,
             uploaded: true,
             msg_id: uploadRes ? safeEncryptId(uploadRes.id, bucket.id) : null,
           });
         } catch (err) {
           console.error('File upload to Telegram error:', err);
           results.push({
-            name: file.originalname,
+            name: cleanFileName,
             uploaded: false,
             error: err.message,
           });

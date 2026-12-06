@@ -38,7 +38,8 @@ async function processNextJob() {
         try {
           db.prepare("UPDATE upload_queues SET status = 'uploading_to_cloud', progress = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(percent, job.id);
         } catch {}
-      }
+      },
+      job.folder_path || ''
     );
 
     // 3. Mark completed and remove temp file

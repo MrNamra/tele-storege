@@ -84,6 +84,14 @@ db.exec(`
     "created_at" DATETIME DEFAULT CURRENT_TIMESTAMP,
     "updated_at" DATETIME DEFAULT CURRENT_TIMESTAMP
   );
+  CREATE TABLE IF NOT EXISTS "folders" (
+    "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    "bucket_id" INTEGER NOT NULL,
+    "path" VARCHAR NOT NULL,
+    "created_at" DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE("bucket_id", "path"),
+    FOREIGN KEY("bucket_id") REFERENCES "buckets"("id") ON DELETE CASCADE
+  );
 `);
 
 try {
@@ -91,6 +99,9 @@ try {
 } catch {}
 try {
   db.exec('ALTER TABLE upload_queues ADD COLUMN share_code VARCHAR');
+} catch {}
+try {
+  db.exec('ALTER TABLE upload_queues ADD COLUMN folder_path VARCHAR');
 } catch {}
 try {
   db.exec("ALTER TABLE buckets ADD COLUMN kind VARCHAR NOT NULL DEFAULT 'drive'");

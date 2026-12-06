@@ -11,7 +11,7 @@ function getUserPhotosBucket(userId) {
 
 /**
  * Returns (or creates) the single dedicated private Photos bucket for a user.
- * Shared across the built-in Photos UI, WebDAV (/webdav/Photos), and the Immich bridge.
+ * Shared across the built-in Photos UI and WebDAV (/webdav/Photos).
  * Hidden from normal Drives lists and does not consume drive quota.
  */
 async function ensureUserPhotosBucket(userId, displayNameHint = '') {

@@ -11,6 +11,12 @@ const { getTmpDir, getAssembledDir, safeMkdirSync } = require('../utils/storageP
 const { processNextJob } = require('../services/queueService');
 const { safeDecryptId } = require('../utils/crypto');
 const { getUserPhotosBucket, ensureUserPhotosBucket } = require('../utils/photosBucket');
+const {
+  normalizeFolderPath,
+  ensureFolderHierarchy,
+  getDirectChildFolders,
+  isKnownFolder,
+} = require('../utils/folderPaths');
 
 function escapeXml(str) {
   if (!str) return '';
@@ -22,13 +28,81 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
-function parseWebdavPath(req) {
-  const rawSegments = req.path.split('/').filter(Boolean);
-  const segments = rawSegments.map((s) => decodeURIComponent(s).trim());
+function parseWebdavSegments(rawPath) {
+  const rawSegments = String(rawPath || '').split('/').filter(Boolean);
+  const segments = rawSegments
+    .map((s) => decodeURIComponent(s).trim())
+    .filter((s) => s && s !== '.' && s !== '..');
+  const bucketName = segments[0] || null;
+  const subSegments = segments.slice(1);
+  const subPath = subSegments.join('/');
+  const parentPath = subSegments.length > 1 ? subSegments.slice(0, -1).join('/') : '';
+  const leafName = subSegments.length > 0 ? subSegments[subSegments.length - 1] : null;
   return {
-    bucketName: segments[0] || null,
-    fileName: segments.slice(1).join('/') || null,
+    bucketName,
+    subPath,
+    parentPath,
+    leafName,
+    fileName: subPath || null,
   };
+}
+
+function parseWebdavPath(req) {
+  return parseWebdavSegments(req.path);
+}
+
+function encodeWebdavHref(prefix, bucketName, subPath = '', isCollection = false) {
+  const parts = [prefix, encodeURIComponent(bucketName)];
+  if (subPath) {
+    for (const seg of subPath.split('/').filter(Boolean)) {
+      parts.push(encodeURIComponent(seg));
+    }
+  }
+  return parts.join('/') + (isCollection ? '/' : '');
+}
+
+async function getBucketMergedFiles(bucket) {
+  let channelFiles = [];
+  try {
+    const channelData = await telegramService.getChannelFiles(bucket.channel_id, bucket.access_hash, bucket.id, 1, 1000);
+    channelFiles = channelData.files;
+  } catch (err) {
+    console.error('[WebDAV] Error fetching channel files:', err.message);
+  }
+
+  const pendingUploads = db
+    .prepare("SELECT * FROM upload_queues WHERE bucket_id = ? AND status IN ('pending', 'processing', 'uploading_to_cloud') ORDER BY id DESC")
+    .all(bucket.id);
+
+  const fileMap = new Map();
+  for (const f of channelFiles) {
+    const fp = normalizeFolderPath(f.folder_path || '');
+    const key = `${fp}/${f.file_name}`;
+    fileMap.set(key, {
+      msg_id: f.msg_id,
+      file_name: f.file_name,
+      folder_path: fp,
+      size: f.size || 0,
+      mime_type: f.mime_type || mime.lookup(f.file_name) || 'application/octet-stream',
+      date: f.date ? new Date(f.date * 1000).toUTCString() : new Date().toUTCString(),
+      pending: null,
+    });
+  }
+  for (const p of pendingUploads) {
+    const fp = normalizeFolderPath(p.folder_path || '');
+    const key = `${fp}/${p.file_name}`;
+    fileMap.set(key, {
+      msg_id: `queue_${p.id}`,
+      file_name: p.file_name,
+      folder_path: fp,
+      size: p.file_size || 0,
+      mime_type: mime.lookup(p.file_name) || 'application/octet-stream',
+      date: new Date(p.created_at || Date.now()).toUTCString(),
+      pending: p,
+    });
+  }
+
+  return Array.from(fileMap.values());
 }
 
 async function resolveUserBucket(user, bucketName) {
@@ -170,20 +244,26 @@ router.all('*', async (req, res, next) => {
         }
       }
     }
-    // CASE B: Inside a Bucket /webdav/BucketName/ -> list files
-    else if (bucketName && !fileName) {
+    // CASE B & C: Inside a Bucket /webdav/BucketName/... (nested folders & files)
+    else {
       const bucket = await resolveUserBucket(req.user, bucketName);
-      if (!bucket) {
-        return res.status(404).end();
-      }
+      if (!bucket) return res.status(404).end();
 
-      const bHref = `${prefix}/${encodeURIComponent(bucket.bucketName)}/`;
-      xmlResponses += `
+      const allFiles = await getBucketMergedFiles(bucket);
+      const targetSubPath = normalizeFolderPath(fileName || '');
+
+      // Check if path refers to a folder (bucket root when !targetSubPath, or known folder)
+      const isDir = !targetSubPath || isKnownFolder(bucket.id, targetSubPath, allFiles);
+
+      if (isDir) {
+        const dirHref = encodeWebdavHref(prefix, bucket.bucketName, targetSubPath, true);
+        const dirName = targetSubPath ? targetSubPath.split('/').pop() : bucket.bucketName;
+        xmlResponses += `
   <D:response>
-    <D:href>${bHref}</D:href>
+    <D:href>${dirHref}</D:href>
     <D:propstat>
       <D:prop>
-        <D:displayname>${escapeXml(bucket.bucketName)}</D:displayname>
+        <D:displayname>${escapeXml(dirName)}</D:displayname>
         <D:resourcetype><D:collection/></D:resourcetype>
         <D:getlastmodified>${new Date(bucket.created_at || Date.now()).toUTCString()}</D:getlastmodified>
       </D:prop>
@@ -191,42 +271,27 @@ router.all('*', async (req, res, next) => {
     </D:propstat>
   </D:response>`;
 
-      if (depth !== '0') {
-        try {
-          const channelData = await telegramService.getChannelFiles(
-            bucket.channel_id,
-            bucket.access_hash,
-            bucket.id,
-            1,
-            1000
-          );
-
-          // Merge active uploads from upload_queues so uploaded files appear immediately in drive
-          const pendingUploads = db.prepare(
-            "SELECT * FROM upload_queues WHERE bucket_id = ? AND status IN ('pending', 'processing', 'uploading_to_cloud') ORDER BY id DESC"
-          ).all(bucket.id);
-
-          const fileMap = new Map();
-          for (const f of channelData.files) {
-            fileMap.set(f.file_name, {
-              file_name: f.file_name,
-              size: f.size || 0,
-              mime_type: f.mime_type || mime.lookup(f.file_name) || 'application/octet-stream',
-              date: f.date ? new Date(f.date * 1000).toUTCString() : new Date().toUTCString(),
-            });
-          }
-          for (const p of pendingUploads) {
-            fileMap.set(p.file_name, {
-              file_name: p.file_name,
-              size: p.file_size || 0,
-              mime_type: mime.lookup(p.file_name) || 'application/octet-stream',
-              date: new Date(p.created_at || Date.now()).toUTCString(),
-            });
+        if (depth !== '0') {
+          const childFolders = getDirectChildFolders(bucket.id, targetSubPath, allFiles);
+          for (const folder of childFolders) {
+            const subHref = encodeWebdavHref(prefix, bucket.bucketName, folder.path, true);
+            xmlResponses += `
+  <D:response>
+    <D:href>${subHref}</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:displayname>${escapeXml(folder.name)}</D:displayname>
+        <D:resourcetype><D:collection/></D:resourcetype>
+        <D:getlastmodified>${new Date(folder.created_at || bucket.created_at || Date.now()).toUTCString()}</D:getlastmodified>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>`;
           }
 
-          for (const f of fileMap.values()) {
-            const fHref = `${prefix}/${encodeURIComponent(bucket.bucketName)}/${encodeURIComponent(f.file_name)}`;
-
+          const dirFiles = allFiles.filter((f) => f.folder_path === targetSubPath);
+          for (const f of dirFiles) {
+            const fHref = encodeWebdavHref(prefix, bucket.bucketName, targetSubPath ? `${targetSubPath}/${f.file_name}` : f.file_name, false);
             xmlResponses += `
   <D:response>
     <D:href>${fHref}</D:href>
@@ -242,45 +307,15 @@ router.all('*', async (req, res, next) => {
     </D:propstat>
   </D:response>`;
           }
-        } catch (err) {
-          console.error('[WebDAV] Error fetching channel files:', err.message);
         }
-      }
-    }
-    // CASE C: Specific File /webdav/BucketName/fileName
-    else {
-      const bucket = await resolveUserBucket(req.user, bucketName);
-      if (!bucket) return res.status(404).end();
-
-      const pending = db.prepare(
-        "SELECT * FROM upload_queues WHERE bucket_id = ? AND file_name = ? AND status IN ('pending', 'processing', 'uploading_to_cloud') ORDER BY id DESC LIMIT 1"
-      ).get(bucket.id, fileName);
-
-      let f = null;
-      if (pending) {
-        f = {
-          file_name: pending.file_name,
-          size: pending.file_size || 0,
-          mime_type: mime.lookup(pending.file_name) || 'application/octet-stream',
-          date: new Date(pending.created_at || Date.now()).toUTCString(),
-        };
       } else {
-        const channelData = await telegramService.getChannelFiles(bucket.channel_id, bucket.access_hash, bucket.id, 1, 1000);
-        const item = channelData.files.find((i) => i.file_name === fileName);
-        if (item) {
-          f = {
-            file_name: item.file_name,
-            size: item.size || 0,
-            mime_type: item.mime_type || mime.lookup(item.file_name) || 'application/octet-stream',
-            date: item.date ? new Date(item.date * 1000).toUTCString() : new Date().toUTCString(),
-          };
-        }
-      }
+        // Specific file inside root or nested subfolder
+        const { parentPath, leafName } = parseWebdavPath(req);
+        const f = allFiles.find((item) => item.folder_path === parentPath && item.file_name === leafName);
+        if (!f) return res.status(404).end();
 
-      if (!f) return res.status(404).end();
-
-      const fHref = `${prefix}/${encodeURIComponent(bucket.bucketName)}/${encodeURIComponent(f.file_name)}`;
-      xmlResponses += `
+        const fHref = encodeWebdavHref(prefix, bucket.bucketName, parentPath ? `${parentPath}/${f.file_name}` : f.file_name, false);
+        xmlResponses += `
   <D:response>
     <D:href>${fHref}</D:href>
     <D:propstat>
@@ -294,6 +329,7 @@ router.all('*', async (req, res, next) => {
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
   </D:response>`;
+      }
     }
 
     const xml = `<?xml version="1.0" encoding="utf-8" ?>
@@ -311,45 +347,31 @@ router.all('*', async (req, res, next) => {
   }
 });
 
-// 3. GET & HEAD Handler (Stream or download file directly from drive)
+// 3. GET & HEAD Handler (Stream file or HTML directory index)
 router.all('*', async (req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return next();
 
   try {
-    const { bucketName, fileName } = parseWebdavPath(req);
+    const { bucketName, subPath, parentPath, leafName } = parseWebdavPath(req);
     const prefix = req.baseUrl || '/webdav';
 
-    // If root or bucket collection, show simple HTML index for browser requests
-    if (!fileName) {
-      const buckets = db.prepare('SELECT * FROM buckets WHERE user_id = ? ORDER BY id DESC').all(req.user.id);
-      let listHtml = '';
-      if (!bucketName) {
-        if (!getUserPhotosBucket(req.user.id)) {
-          try {
-            await ensureUserPhotosBucket(req.user.id, req.user.name || req.user.email);
-          } catch (_) {}
-        }
-        const allBuckets = db.prepare('SELECT * FROM buckets WHERE user_id = ? ORDER BY id DESC').all(req.user.id);
-        listHtml = allBuckets.map((b) => `<li><a href="${prefix}/${encodeURIComponent(b.bucketName)}/">${escapeXml(b.bucketName)}</a></li>`).join('\n');
-      } else {
-        const bucket = await resolveUserBucket(req.user, bucketName);
-        if (!bucket) return res.status(404).send('Drive not found');
-        const channelData = await telegramService.getChannelFiles(bucket.channel_id, bucket.access_hash, bucket.id, 1, 1000);
-        const pendingUploads = db.prepare(
-          "SELECT * FROM upload_queues WHERE bucket_id = ? AND status IN ('pending', 'processing', 'uploading_to_cloud') ORDER BY id DESC"
-        ).all(bucket.id);
-        const map = new Map();
-        for (const f of channelData.files) map.set(f.file_name, f.size);
-        for (const p of pendingUploads) map.set(p.file_name, p.file_size);
-        listHtml = Array.from(map.entries()).map(([name, size]) => `<li>📄 <a href="${prefix}/${encodeURIComponent(bucket.bucketName)}/${encodeURIComponent(name)}">${escapeXml(name)}</a> (${size} bytes)</li>`).join('\n');
+    if (!bucketName) {
+      if (!getUserPhotosBucket(req.user.id)) {
+        try {
+          await ensureUserPhotosBucket(req.user.id, req.user.name || req.user.email);
+        } catch (_) {}
       }
+      const allBuckets = db.prepare('SELECT * FROM buckets WHERE user_id = ? ORDER BY id DESC').all(req.user.id);
+      const listHtml = allBuckets
+        .map((b) => `<li>📁 <a href="${prefix}/${encodeURIComponent(b.bucketName)}/">${escapeXml(b.bucketName)}</a></li>`)
+        .join('\n');
 
       return res.status(200).send(`
         <!DOCTYPE html>
         <html>
         <head><title>Personal Cloud Drive - WebDAV</title></head>
         <body style="font-family: system-ui, sans-serif; padding: 2rem;">
-          <h2>📁 ${escapeXml(bucketName || 'Personal Cloud Drive')}</h2>
+          <h2>📁 Personal Cloud Drive</h2>
           <p>Connected as: <strong>${escapeXml(req.user.email)}</strong></p>
           <ul>${listHtml}</ul>
         </body>
@@ -357,19 +379,44 @@ router.all('*', async (req, res, next) => {
       `);
     }
 
-    // Specific file requested
     const bucket = await resolveUserBucket(req.user, bucketName);
     if (!bucket) return res.status(404).send('Drive not found');
 
-    // If file is still pending/processing in upload queue, stream directly from staged local disk
-    const pending = db.prepare(
-      "SELECT * FROM upload_queues WHERE bucket_id = ? AND file_name = ? AND status IN ('pending', 'processing', 'uploading_to_cloud') ORDER BY id DESC LIMIT 1"
-    ).get(bucket.id, fileName);
+    const allFiles = await getBucketMergedFiles(bucket);
+    const normSub = normalizeFolderPath(subPath);
+    const isDir = !normSub || isKnownFolder(bucket.id, normSub, allFiles);
 
-    if (pending && fs.existsSync(pending.file_path)) {
-      const stats = fs.statSync(pending.file_path);
+    if (isDir) {
+      const childFolders = getDirectChildFolders(bucket.id, normSub, allFiles);
+      const dirFiles = allFiles.filter((f) => f.folder_path === normSub);
+      const folderHtml = childFolders
+        .map((fd) => `<li>📁 <a href="${encodeWebdavHref(prefix, bucket.bucketName, fd.path, true)}">${escapeXml(fd.name)}/</a></li>`)
+        .join('\n');
+      const fileHtml = dirFiles
+        .map((f) => `<li>📄 <a href="${encodeWebdavHref(prefix, bucket.bucketName, normSub ? `${normSub}/${f.file_name}` : f.file_name, false)}">${escapeXml(f.file_name)}</a> (${f.size} bytes)</li>`)
+        .join('\n');
+
+      return res.status(200).send(`
+        <!DOCTYPE html>
+        <html>
+        <head><title>${escapeXml(bucket.bucketName)} - WebDAV</title></head>
+        <body style="font-family: system-ui, sans-serif; padding: 2rem;">
+          <h2>📁 ${escapeXml(normSub ? `${bucket.bucketName}/${normSub}` : bucket.bucketName)}</h2>
+          <p>Connected as: <strong>${escapeXml(req.user.email)}</strong></p>
+          <ul>${folderHtml}${fileHtml}</ul>
+        </body>
+        </html>
+      `);
+    }
+
+    // Specific file requested
+    const file = allFiles.find((f) => f.folder_path === parentPath && f.file_name === leafName);
+    if (!file) return res.status(404).send('File not found');
+
+    if (file.pending && fs.existsSync(file.pending.file_path)) {
+      const stats = fs.statSync(file.pending.file_path);
       const fileSize = stats.size;
-      const contentType = mime.lookup(fileName) || 'application/octet-stream';
+      const contentType = mime.lookup(file.file_name) || 'application/octet-stream';
       const lastModified = stats.mtime.toUTCString();
 
       if (req.method === 'HEAD') {
@@ -402,7 +449,7 @@ router.all('*', async (req, res, next) => {
           'Content-Type': contentType,
           'Last-Modified': lastModified,
         });
-        return fs.createReadStream(pending.file_path, { start, end }).pipe(res);
+        return fs.createReadStream(file.pending.file_path, { start, end }).pipe(res);
       }
 
       res.set({
@@ -411,22 +458,18 @@ router.all('*', async (req, res, next) => {
         'Accept-Ranges': 'bytes',
         'Last-Modified': lastModified,
       });
-      return fs.createReadStream(pending.file_path).pipe(res);
+      return fs.createReadStream(file.pending.file_path).pipe(res);
     }
-
-    const channelData = await telegramService.getChannelFiles(bucket.channel_id, bucket.access_hash, bucket.id, 1, 1000);
-    const file = channelData.files.find((f) => f.file_name === fileName);
-    if (!file) return res.status(404).send('File not found');
 
     const msgId = safeDecryptId(file.msg_id, bucket.id) || (isFinite(file.msg_id) ? parseInt(file.msg_id, 10) : null);
     if (!msgId) return res.status(404).send('Invalid file ID');
 
     if (req.method === 'HEAD') {
       res.set({
-        'Content-Type': file.mime_type || mime.lookup(fileName) || 'application/octet-stream',
+        'Content-Type': file.mime_type || mime.lookup(file.file_name) || 'application/octet-stream',
         'Content-Length': file.size || 0,
         'Accept-Ranges': 'bytes',
-        'Last-Modified': file.date ? new Date(file.date * 1000).toUTCString() : new Date().toUTCString(),
+        'Last-Modified': file.date || new Date().toUTCString(),
       });
       return res.status(200).end();
     }
@@ -438,13 +481,13 @@ router.all('*', async (req, res, next) => {
   }
 });
 
-// 4. PUT Handler (Copy-paste / drag-and-drop file directly into drive)
+// 4. PUT Handler (Copy-paste / drag-and-drop file directly into drive or subfolder)
 router.all('*', async (req, res, next) => {
   if (req.method !== 'PUT') return next();
 
   try {
-    const { bucketName, fileName } = parseWebdavPath(req);
-    if (!bucketName || !fileName) {
+    const { bucketName, parentPath, leafName } = parseWebdavPath(req);
+    if (!bucketName || !leafName) {
       return res.status(400).send('Must specify drive and file name for upload');
     }
 
@@ -453,9 +496,14 @@ router.all('*', async (req, res, next) => {
       return res.status(404).send('Destination drive not found');
     }
 
+    const folderPath = normalizeFolderPath(parentPath);
+    if (folderPath) {
+      ensureFolderHierarchy(bucket.id, folderPath);
+    }
+
     // Pipe incoming binary stream directly to assembled storage directory
     const uploadId = crypto.randomUUID();
-    const safeBaseName = path.basename(fileName).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeBaseName = path.basename(leafName).replace(/[^a-zA-Z0-9._-]/g, '_');
     const targetDir = getAssembledDir();
     safeMkdirSync(targetDir);
     const finalPath = path.join(targetDir, `dav_${uploadId}_${safeBaseName}`);
@@ -471,26 +519,25 @@ router.all('*', async (req, res, next) => {
 
     const stats = fs.statSync(finalPath);
 
-    // Cancel any previous queued job for same file in this bucket
+    // Cancel any previous queued job for same file in same folder of this bucket
     const existingQueue = db.prepare(
-      "SELECT * FROM upload_queues WHERE bucket_id = ? AND file_name = ? AND status IN ('pending', 'processing', 'uploading_to_cloud')"
-    ).all(bucket.id, fileName);
+      "SELECT * FROM upload_queues WHERE bucket_id = ? AND file_name = ? AND COALESCE(folder_path, '') = ? AND status IN ('pending', 'processing', 'uploading_to_cloud')"
+    ).all(bucket.id, leafName, folderPath);
     for (const eq of existingQueue) {
       db.prepare("UPDATE upload_queues SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(eq.id);
       try { if (fs.existsSync(eq.file_path)) fs.unlinkSync(eq.file_path); } catch (_) {}
     }
 
-    // Insert into upload_queues for fast background cloud synchronization
     db.prepare(
-      `INSERT INTO upload_queues (upload_id, bucket_id, channel_id, file_path, file_name, file_size, status, progress, user_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-    ).run(uploadId, bucket.id, bucket.channel_id, finalPath, fileName, stats.size, req.user.id);
+      `INSERT INTO upload_queues (upload_id, bucket_id, channel_id, file_path, file_name, file_size, status, progress, user_id, folder_path, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+    ).run(uploadId, bucket.id, bucket.channel_id, finalPath, leafName, stats.size, req.user.id, folderPath);
 
     processNextJob();
 
     const prefix = req.baseUrl || '/webdav';
     res.set({
-      Location: `${prefix}/${encodeURIComponent(bucket.bucketName)}/${encodeURIComponent(fileName)}`,
+      Location: encodeWebdavHref(prefix, bucket.bucketName, folderPath ? `${folderPath}/${leafName}` : leafName, false),
       DAV: '1, 2',
     });
     return res.status(201).end();
@@ -500,32 +547,60 @@ router.all('*', async (req, res, next) => {
   }
 });
 
-// 5. DELETE Handler (Delete file or drive from OS file explorer)
+// 5. DELETE Handler (Delete file, nested folder, or drive from OS file explorer)
 router.all('*', async (req, res, next) => {
   if (req.method !== 'DELETE') return next();
 
   try {
-    const { bucketName, fileName } = parseWebdavPath(req);
+    const { bucketName, subPath, parentPath, leafName } = parseWebdavPath(req);
     if (!bucketName) return res.status(400).send('Invalid target');
 
     const bucket = await resolveUserBucket(req.user, bucketName);
     if (!bucket) return res.status(404).send('Drive not found');
 
-    // Case A: Delete file
-    if (fileName) {
+    const normSub = normalizeFolderPath(subPath);
+
+    // Case A: Delete folder or file inside bucket
+    if (normSub) {
+      const allFiles = await getBucketMergedFiles(bucket);
+      const isDir = isKnownFolder(bucket.id, normSub, allFiles);
+
+      if (isDir) {
+        db.prepare('DELETE FROM folders WHERE bucket_id = ? AND (path = ? OR path LIKE ?)')
+          .run(bucket.id, normSub, `${normSub}/%`);
+
+        const pendingInDir = db
+          .prepare("SELECT * FROM upload_queues WHERE bucket_id = ? AND status IN ('pending', 'processing', 'uploading_to_cloud') AND (folder_path = ? OR folder_path LIKE ?)")
+          .all(bucket.id, normSub, `${normSub}/%`);
+        for (const job of pendingInDir) {
+          db.prepare("UPDATE upload_queues SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(job.id);
+          try { if (fs.existsSync(job.file_path)) fs.unlinkSync(job.file_path); } catch (_) {}
+        }
+
+        const msgIds = [];
+        for (const f of allFiles) {
+          if (!f.pending && (f.folder_path === normSub || f.folder_path.startsWith(`${normSub}/`))) {
+            const msgId = safeDecryptId(f.msg_id, bucket.id) || parseInt(f.msg_id, 10);
+            if (msgId) msgIds.push(msgId);
+          }
+        }
+        if (msgIds.length > 0) {
+          await telegramService.deleteMessages(bucket.channel_id, bucket.access_hash, msgIds);
+        }
+        return res.status(204).end();
+      }
+
+      // Single file delete
       const pending = db.prepare(
-        "SELECT * FROM upload_queues WHERE bucket_id = ? AND file_name = ? AND status IN ('pending', 'processing', 'uploading_to_cloud')"
-      ).all(bucket.id, fileName);
+        "SELECT * FROM upload_queues WHERE bucket_id = ? AND file_name = ? AND COALESCE(folder_path, '') = ? AND status IN ('pending', 'processing', 'uploading_to_cloud')"
+      ).all(bucket.id, leafName, parentPath);
 
       for (const job of pending) {
         db.prepare("UPDATE upload_queues SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(job.id);
-        try {
-          if (fs.existsSync(job.file_path)) fs.unlinkSync(job.file_path);
-        } catch (_) {}
+        try { if (fs.existsSync(job.file_path)) fs.unlinkSync(job.file_path); } catch (_) {}
       }
 
-      const channelData = await telegramService.getChannelFiles(bucket.channel_id, bucket.access_hash, bucket.id, 1, 1000);
-      const file = channelData.files.find((f) => f.file_name === fileName);
+      const file = allFiles.find((f) => !f.pending && f.folder_path === parentPath && f.file_name === leafName);
       if (file) {
         const msgId = safeDecryptId(file.msg_id, bucket.id) || parseInt(file.msg_id, 10);
         if (msgId) {
@@ -556,14 +631,22 @@ router.all('*', async (req, res, next) => {
   }
 });
 
-// 6. MKCOL Handler (Create new drive / folder from OS file explorer)
+// 6. MKCOL Handler (Create new drive or nested subfolder from OS file explorer)
 router.all('*', async (req, res, next) => {
   if (req.method !== 'MKCOL') return next();
 
   try {
-    const { bucketName, fileName } = parseWebdavPath(req);
-    if (!bucketName || fileName) {
-      return res.status(403).send('Only top-level drives can be created via MKCOL');
+    const { bucketName, subPath } = parseWebdavPath(req);
+    if (!bucketName) {
+      return res.status(400).send('Folder name required');
+    }
+
+    // Subfolder inside an existing drive
+    if (subPath) {
+      const bucket = await resolveUserBucket(req.user, bucketName);
+      if (!bucket) return res.status(404).send('Drive not found');
+      ensureFolderHierarchy(bucket.id, subPath);
+      return res.status(201).end();
     }
 
     if (req.user.bucketAllowed < 1) {
@@ -593,6 +676,100 @@ router.all('*', async (req, res, next) => {
   } catch (error) {
     console.error('[WebDAV] MKCOL error:', error);
     return res.status(500).send('Drive creation failed');
+  }
+});
+
+// 6b. MOVE Handler (Rename or move files and folders in OS file explorer)
+router.all('*', async (req, res, next) => {
+  if (req.method !== 'MOVE') return next();
+
+  try {
+    const src = parseWebdavPath(req);
+    const rawDest = req.headers['destination'];
+    if (!src.bucketName || !rawDest) return res.status(400).send('Invalid MOVE request');
+
+    let destPathname = String(rawDest);
+    try {
+      if (/^https?:\/\//i.test(destPathname)) {
+        destPathname = new URL(destPathname).pathname;
+      }
+    } catch (_) {}
+
+    const basePrefix = req.baseUrl || '/webdav';
+    if (destPathname.startsWith(basePrefix)) {
+      destPathname = destPathname.slice(basePrefix.length);
+    }
+
+    const dest = parseWebdavSegments(destPathname);
+    if (!dest.bucketName || src.bucketName !== dest.bucketName || !src.subPath || !dest.subPath) {
+      return res.status(403).send('Cross-drive moves are not supported');
+    }
+
+    const bucket = await resolveUserBucket(req.user, src.bucketName);
+    if (!bucket) return res.status(404).send('Drive not found');
+
+    const allFiles = await getBucketMergedFiles(bucket);
+    const srcSub = normalizeFolderPath(src.subPath);
+    const destSub = normalizeFolderPath(dest.subPath);
+
+    if (isKnownFolder(bucket.id, srcSub, allFiles)) {
+      if (destSub === srcSub || destSub.startsWith(`${srcSub}/`)) {
+        return res.status(409).send('Cannot move folder into itself');
+      }
+      const parentOfDest = destSub.includes('/') ? destSub.slice(0, destSub.lastIndexOf('/')) : '';
+      if (parentOfDest) ensureFolderHierarchy(bucket.id, parentOfDest);
+
+      const rows = db
+        .prepare('SELECT id, path FROM folders WHERE bucket_id = ? AND (path = ? OR path LIKE ?)')
+        .all(bucket.id, srcSub, `${srcSub}/%`);
+      const tx = db.transaction(() => {
+        if (rows.length === 0) {
+          db.prepare('INSERT OR IGNORE INTO folders (bucket_id, path) VALUES (?, ?)').run(bucket.id, destSub);
+        } else {
+          for (const r of rows) {
+            db.prepare('UPDATE folders SET path = ? WHERE id = ?').run(destSub + r.path.slice(srcSub.length), r.id);
+          }
+        }
+        const queued = db
+          .prepare('SELECT id, folder_path FROM upload_queues WHERE bucket_id = ? AND (folder_path = ? OR folder_path LIKE ?)')
+          .all(bucket.id, srcSub, `${srcSub}/%`);
+        for (const q of queued) {
+          db.prepare('UPDATE upload_queues SET folder_path = ? WHERE id = ?').run(destSub + q.folder_path.slice(srcSub.length), q.id);
+        }
+      });
+      tx();
+
+      for (const f of allFiles) {
+        if (!f.pending && (f.folder_path === srcSub || f.folder_path.startsWith(`${srcSub}/`))) {
+          const nextFp = destSub + f.folder_path.slice(srcSub.length);
+          const msgId = safeDecryptId(f.msg_id, bucket.id) || parseInt(f.msg_id, 10);
+          if (msgId) {
+            await telegramService.updateMessageCaption(bucket.channel_id, bucket.access_hash, msgId, nextFp);
+          }
+        }
+      }
+      return res.status(201).end();
+    }
+
+    // Move single file (supports moving between folders; keeps original filename)
+    const f = allFiles.find((item) => item.folder_path === src.parentPath && item.file_name === src.leafName);
+    if (!f) return res.status(404).send('Source not found');
+    const destFolder = normalizeFolderPath(dest.parentPath);
+    if (destFolder) ensureFolderHierarchy(bucket.id, destFolder);
+
+    if (f.pending) {
+      db.prepare('UPDATE upload_queues SET folder_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(destFolder, f.pending.id);
+    } else {
+      const msgId = safeDecryptId(f.msg_id, bucket.id) || parseInt(f.msg_id, 10);
+      if (msgId) {
+        await telegramService.updateMessageCaption(bucket.channel_id, bucket.access_hash, msgId, destFolder);
+      }
+    }
+
+    return res.status(201).end();
+  } catch (error) {
+    console.error('[WebDAV] MOVE error:', error);
+    return res.status(500).send('Move failed');
   }
 });
 

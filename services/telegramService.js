@@ -12,6 +12,7 @@ const mime = require('mime-types');
 const { safeEncryptId, safeDecryptId, isCompactSignedIdForBucket } = require('../utils/crypto');
 const { getThumbnailsDir, safeMkdirSync } = require('../utils/storagePaths');
 const { isHeicFile, extractHeicThumbnail, convertHeicToJpeg } = require('../utils/heicProcessor');
+const { encodeFolderCaption, decodeFolderCaption } = require('../utils/folderPaths');
 
 function extractVideoThumbnail(filePath) {
   const tmpThumb = path.join(os.tmpdir(), `cv_thumb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`);
@@ -259,7 +260,7 @@ async function getChannelFiles(channelId, accessHash, bucketId, page = 1, perPag
   const peer = getInputPeer(channelId, accessHash);
 
   page = Math.max(1, parseInt(page, 10) || 1);
-  perPage = Math.max(1, Math.min(100, parseInt(perPage, 10) || 15));
+  perPage = Math.max(1, Math.min(1000, parseInt(perPage, 10) || 15));
 
   const emptyResponse = {
     files: [],
@@ -351,6 +352,7 @@ async function getChannelFiles(channelId, accessHash, bucketId, page = 1, perPag
       date: msg.date,
       type,
       file_name: fileName,
+      folder_path: decodeFolderCaption(msg.message || ''),
       mime_type: mimeType,
       size,
       thumbnail: `/t/${bucketId}/${encId}`,
@@ -814,7 +816,7 @@ async function streamMedia(channelId, accessHash, msgId, req, res, forceDownload
   }
 }
 
-async function uploadFileToChannel(channelId, accessHash, filePath, originalName, progressCallback) {
+async function uploadFileToChannel(channelId, accessHash, filePath, originalName, progressCallback, folderPath = '') {
   const client = await getClient();
   const peer = getInputPeer(channelId, accessHash);
 
@@ -855,6 +857,7 @@ async function uploadFileToChannel(channelId, accessHash, filePath, originalName
     // Multi-worker parallel chunk streaming for high-speed cloud transfer (up to 8 parallel workers)
     const workers = fileSize > 50 * 1024 * 1024 ? 8 : (fileSize > 10 * 1024 * 1024 ? 4 : 2);
 
+    const caption = encodeFolderCaption(folderPath);
     const sendOptions = {
       file: filePath,
       fileSize,
@@ -868,6 +871,9 @@ async function uploadFileToChannel(channelId, accessHash, filePath, originalName
         }
       },
     };
+    if (caption) {
+      sendOptions.caption = caption;
+    }
     if (tmpThumb && fs.existsSync(tmpThumb)) {
       sendOptions.thumb = tmpThumb;
     }
@@ -879,6 +885,17 @@ async function uploadFileToChannel(channelId, accessHash, filePath, originalName
       try { fs.unlinkSync(tmpThumb); } catch (_) {}
     }
   }
+}
+
+async function updateMessageCaption(channelId, accessHash, msgId, folderPath = '') {
+  const client = await getClient();
+  const peer = getInputPeer(channelId, accessHash);
+  const text = encodeFolderCaption(folderPath);
+  await client.editMessage(peer, {
+    message: Number(msgId),
+    text,
+  });
+  return true;
 }
 
 async function deleteMessages(channelId, accessHash, msgIds) {
@@ -903,6 +920,7 @@ module.exports = {
   streamMedia,
   serveFallbackBadge,
   uploadFileToChannel,
+  updateMessageCaption,
   deleteMessages,
   isHeicFile,
   extractHeicThumbnail,

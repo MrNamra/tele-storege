@@ -6,7 +6,6 @@ const path = require('path');
 
 process.env.DB_FILE = path.join(os.tmpdir(), `tele_photos_test_${Date.now()}.sqlite`);
 process.env.APP_KEY = 'base64:photos-api-test-key-32-bytes-long=';
-process.env.IMMICH_BRIDGE_SECRET = 'shared-immich-secret-456';
 
 const telegramService = require('../services/telegramService');
 const { safeEncryptId } = require('../utils/crypto');
@@ -127,31 +126,15 @@ async function reqJson(port, method, reqPath, body, token) {
     const davDelPhotos = await reqRaw(port, 'DELETE', '/webdav/Photos', { Authorization: basicAuth });
     assert.strictEqual(davDelPhotos.status, 403, 'Photos folder cannot be deleted from WebDAV');
 
-    // 6. Immich bridge uploads for alice@test.local MUST go into the EXACT SAME Photos bucket
-    const sample = Buffer.from('immich-app-photo-bytes');
-    const immichUp = await reqRaw(
-      port,
-      'POST',
-      '/api/immich/upload',
-      {
-        'x-immich-secret': process.env.IMMICH_BRIDGE_SECRET,
-        'x-owner-id': 'immich-uuid-alice',
-        'x-owner-email': encodeURIComponent('alice@test.local'),
-        'x-owner-name': encodeURIComponent('Alice'),
-        'x-file-name': encodeURIComponent('from_immich_app.jpg'),
-        'content-length': sample.length,
-      },
-      sample
-    );
-    assert.strictEqual(immichUp.status, 200);
-    const immichJson = JSON.parse(immichUp.raw);
-    assert.strictEqual(String(immichJson.bucketId), String(photosBucketId), 'Immich must share the exact same Photos bucket');
+    // 6. Seed a photo into Alice's Photos bucket
+    const photosBucketRow = db.prepare('SELECT * FROM buckets WHERE id = ?').get(photosBucketId);
+    await telegramService.uploadFileToChannel(photosBucketRow.channel_id, photosBucketRow.access_hash, '', 'vacation_photo.jpg');
 
-    // 7. Timeline returns ONLY Photos bucket media (includes Immich upload, excludes Work drive photo!)
+    // 7. Timeline returns ONLY Photos bucket media (excludes Work drive photo!)
     const tl = await reqJson(port, 'GET', '/api/photos/timeline', null, tokA);
     assert.strictEqual(tl.status, 200);
     assert.strictEqual(tl.body.data.length, 1, 'timeline must NOT include regular Work drive files');
-    assert.strictEqual(tl.body.data[0].file_name, 'from_immich_app.jpg');
+    assert.strictEqual(tl.body.data[0].file_name, 'vacation_photo.jpg');
 
     // 8. Favorite + cross-user isolation + delete
     const photoItem = tl.body.data[0];
@@ -164,7 +147,7 @@ async function reqJson(port, method, reqPath, body, token) {
     const aliceDel = await reqJson(port, 'POST', '/api/photos/delete', { items: [{ bucket_id: photoItem.bucket_id, msg_id: photoItem.msg_id }] }, tokA);
     assert.strictEqual(aliceDel.body.deleted, 1);
 
-    console.log('✓ All separated Photos bucket + hidden-from-drives + WebDAV + Immich integration tests passed!');
+    console.log('✓ All separated Photos bucket + hidden-from-drives + WebDAV tests passed!');
   } finally {
     server.close();
     try { db.close(); } catch {}

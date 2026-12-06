@@ -36,7 +36,7 @@ function classifyMedia(file) {
 
 router.use(authMiddleware);
 
-// Media timeline reads ONLY from the user's dedicated Photos storage bucket (hidden from Drives, visible in WebDAV & Immich)
+// Media timeline reads ONLY from the user's dedicated Photos storage bucket (hidden from Drives, visible in WebDAV)
 router.get('/timeline', async (req, res) => {
   try {
     const userId = req.user.id;
@@ -147,7 +147,7 @@ router.get('/timeline', async (req, res) => {
   }
 });
 
-// Returns or creates the user's dedicated hidden Photos bucket (shared with WebDAV & Immich)
+// Returns or creates the user's dedicated hidden Photos bucket (shared with WebDAV)
 router.post('/ensure-default-bucket', async (req, res) => {
   try {
     const bucket = await ensureUserPhotosBucket(req.user.id, req.user.name || req.user.email);

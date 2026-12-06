@@ -3,6 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const db = require('../config/db');
 const { processNextJob } = require('../services/queueService');
+const { splitRelativeFilePath, ensureFolderHierarchy } = require('../utils/folderPaths');
 
 const {
   getChunksDir,
@@ -157,7 +158,16 @@ const init = async (req, res) => {
       });
     }
 
-    const safeName = String(rawFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const rawFolderPath =
+      (req.body && (req.body.folder_path || req.body.folderPath || req.body.path)) ||
+      (req.query && (req.query.folder_path || req.query.path)) ||
+      '';
+    const { fileName: cleanFileName, folderPath } = splitRelativeFilePath(rawFileName, rawFolderPath);
+    if (folderPath) {
+      ensureFolderHierarchy(bucket.id, folderPath);
+    }
+
+    const safeName = cleanFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
     const assembledDir = getAssembledDir();
     safeMkdirSync(assembledDir);
     const assembledPath = path.join(assembledDir, `${uploadId}_${safeName}`);
@@ -165,9 +175,9 @@ const init = async (req, res) => {
     const shareCodeToStore = isShareUpload ? rawCode : (rawCode || null);
 
     db.prepare(
-      `INSERT INTO upload_queues (upload_id, bucket_id, channel_id, file_path, file_name, file_size, status, progress, user_id, share_code, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'uploading', 0, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-    ).run(uploadId, bucket.id, bucket.channel_id, assembledPath, rawFileName, Number(rawFileSize) || 0, userId, shareCodeToStore);
+      `INSERT INTO upload_queues (upload_id, bucket_id, channel_id, file_path, file_name, file_size, status, progress, user_id, share_code, folder_path, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'uploading', 0, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+    ).run(uploadId, bucket.id, bucket.channel_id, assembledPath, cleanFileName, Number(rawFileSize) || 0, userId, shareCodeToStore, folderPath);
 
     return res.status(200).json({
       success: true,

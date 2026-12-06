@@ -15,7 +15,11 @@ router.post('/delete/:bucket', authMiddleware, BucketController.deleteBucket);
 router.post('/share', authMiddleware, BucketController.shareBucket);
 router.post('/end-share/:code', authMiddleware, BucketController.endShare);
 
-// Bucket File Management
+// Bucket File & Folder Management
+router.post('/:bucket/folder', authMiddleware, BucketController.createFolder);
+router.delete('/:bucket/folder', authMiddleware, BucketController.deleteFolder);
+router.post('/:bucket/delete-folder', authMiddleware, BucketController.deleteFolder);
+router.post('/:bucket/move', authMiddleware, BucketController.moveItem);
 router.post('/:bucket/delete-file', authMiddleware, FileController.removeFile);
 router.post('/file/upload', authMiddleware, flexibleUpload, FileController.uploadFile);
 router.all('/file/download/:bucket?/:fileId?', optionalAuthMiddleware, FileController.downloadFile);
